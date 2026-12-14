@@ -354,10 +354,132 @@ fn document(w: u32, h: u32, width_mm: f64, height_mm: f64, groups: &str) -> Stri
     )
 }
 
+/// Contornos exatos dos pixels pretos da máscara, sem suavizar: cada borda
+/// segue a divisa entre pixels. Duas cores vizinhas traçadas assim dividem
+/// exatamente a mesma borda — sem fresta nem sobreposição. Ideal para peças
+/// com cores lado a lado na mesma altura (faces "embutidas").
+///
+/// Coordenadas em pixels (canto superior esquerdo = 0,0). A máscara não
+/// deve ter "pinças" (pixels que só se tocam pela quina): nelas o contorno
+/// fica ambíguo.
+pub fn trace_pixel_shapes(mask: &GrayImage) -> Vec<Shape> {
+    use std::collections::HashMap;
+    let (w, h) = (mask.width() as i64, mask.height() as i64);
+    let ink = |x: i64, y: i64| x >= 0 && y >= 0 && x < w && y < h && mask.get_pixel(x as u32, y as u32).0[0] < 128;
+
+    // 1. Uma aresta por lado de pixel preto que encosta em branco. Sentido:
+    //    o preto fica sempre à direita de quem anda (na tela, y para baixo).
+    //    Guarda também o pixel de origem (para achar o contorno do furo).
+    type V = (i64, i64);
+    let mut next: HashMap<V, Vec<(V, V)>> = HashMap::new(); // início -> [(fim, pixel)]
+    for y in 0..h {
+        for x in 0..w {
+            if !ink(x, y) {
+                continue;
+            }
+            let mut add = |a: V, b: V| next.entry(a).or_default().push((b, (x, y)));
+            if !ink(x, y - 1) {
+                add((x, y), (x + 1, y));
+            }
+            if !ink(x + 1, y) {
+                add((x + 1, y), (x + 1, y + 1));
+            }
+            if !ink(x, y + 1) {
+                add((x + 1, y + 1), (x, y + 1));
+            }
+            if !ink(x - 1, y) {
+                add((x, y + 1), (x, y));
+            }
+        }
+    }
+
+    // 2. Liga as arestas em anéis fechados.
+    let mut rings: Vec<(Vec<Point>, V)> = Vec::new(); // (anel, um pixel preto dele)
+    let mut starts: Vec<V> = next.keys().copied().collect();
+    starts.sort_unstable(); // ordem fixa = resultado repetível
+    for start in starts {
+        while let Some((mut to, pixel)) = next.get_mut(&start).and_then(Vec::pop) {
+            let mut ring = vec![[start.0 as f64, start.1 as f64]];
+            while to != start {
+                ring.push([to.0 as f64, to.1 as f64]);
+                match next.get_mut(&to).and_then(Vec::pop) {
+                    Some((n, _)) => to = n,
+                    None => break, // não deveria acontecer: máscara com pinça
+                }
+            }
+            rings.push((ring, pixel));
+        }
+    }
+
+    // 3. Área positiva = contorno externo; negativa = furo. Cada furo vai
+    //    para o menor contorno que contém o pixel preto vizinho a ele.
+    let area = |r: &[Point]| {
+        let n = r.len();
+        (0..n).map(|i| r[i][0] * r[(i + 1) % n][1] - r[(i + 1) % n][0] * r[i][1]).sum::<f64>() / 2.0
+    };
+    let mut shapes: Vec<(Shape, f64, [f64; 4])> = Vec::new(); // (forma, área, caixa)
+    let mut holes = Vec::new();
+    for (ring, pixel) in rings {
+        let a = area(&ring);
+        if a > 0.0 {
+            let bbox = ring.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| {
+                [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
+            });
+            shapes.push((Shape { outer: ring, holes: Vec::new() }, a, bbox));
+        } else if a < 0.0 {
+            holes.push((ring, pixel));
+        }
+    }
+    for (ring, (px, py)) in holes {
+        let (cx, cy) = (px as f64 + 0.5, py as f64 + 0.5);
+        let owner = shapes
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, b))| cx > b[0] && cx < b[2] && cy > b[1] && cy < b[3])
+            .filter(|(_, (s, _, _))| point_in_ring(&s.outer, cx, cy))
+            .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
+            .map(|(i, _)| i);
+        if let Some(i) = owner {
+            shapes[i].0.holes.push(ring);
+        }
+    }
+    shapes.into_iter().map(|(s, _, _)| s).collect()
+}
+
+/// Ponto dentro do polígono (regra do raio: conta quantas bordas cruza).
+fn point_in_ring(ring: &[Point], x: f64, y: f64) -> bool {
+    let n = ring.len();
+    let mut inside = false;
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + n - 1) % n]);
+        if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::Luma;
+
+    #[test]
+    fn contorno_de_pixels_exato_com_furo() {
+        // Quadrado 6x6 com furo 2x2 no meio e uma ilha 1x1 fora.
+        let mask = GrayImage::from_fn(10, 10, |x, y| {
+            let square = (1..7).contains(&x) && (1..7).contains(&y);
+            let hole = (3..5).contains(&x) && (3..5).contains(&y);
+            Luma([if (square && !hole) || (x, y) == (8, 8) { 0 } else { 255 }])
+        });
+        let shapes = trace_pixel_shapes(&mask);
+        assert_eq!(shapes.len(), 2);
+        let big = shapes.iter().find(|s| s.holes.len() == 1).unwrap();
+        // Contorno segue a divisa dos pixels (inteiros), 4 lados de 6 px.
+        assert!(big.outer.iter().all(|p| p[0].fract() == 0.0 && p[1].fract() == 0.0));
+        assert_eq!(big.outer.len(), 24);
+        assert_eq!(big.holes[0].len(), 8);
+    }
 
     #[test]
     fn quadrado_vira_um_caminho() {

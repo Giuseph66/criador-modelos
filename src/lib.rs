@@ -6,5 +6,7 @@
 pub mod colors;
 pub mod history;
 pub mod mesh;
+pub mod model3mf;
 pub mod processing;
+pub mod render3d;
 pub mod vectorize;

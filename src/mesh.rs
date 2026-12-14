@@ -65,25 +65,54 @@ pub struct LayerMesh {
 /// Gera a malha de todas as camadas. Coordenadas em mm, com a imagem vista
 /// de cima (o eixo Y é invertido para o desenho não sair espelhado).
 pub fn build_meshes(v: &VectorResult, p: &MeshParams) -> Vec<LayerMesh> {
-    let mm_per_px = v.width_mm / v.px_width.max(1) as f64;
-    let to_mm = |pt: &Point| [pt[0] * mm_per_px, (v.px_height as f64 - pt[1]) * mm_per_px];
-
     v.geometry
         .iter()
         .enumerate()
         .map(|(i, layer)| {
             let (z0, z1) = p.z_range(i);
             let mut triangles = Vec::new();
-            for shape in &layer.shapes {
-                let mm = Shape {
-                    outer: shape.outer.iter().map(to_mm).collect(),
-                    holes: shape.holes.iter().map(|h| h.iter().map(to_mm).collect()).collect(),
-                };
-                extrude(&mm, z0, z1, &mut triangles);
-            }
+            extrude_layer(v, i, z0, z1, &mut triangles);
             LayerMesh { color: layer.color, triangles }
         })
         .collect()
+}
+
+/// Extruda as formas da camada `index` do vetor entre as alturas `z0` e
+/// `z1` (mm), acrescentando os triângulos em `out`. Para montar peças com
+/// alturas livres (ex.: peça de duas faces).
+pub fn extrude_layer(v: &VectorResult, index: usize, z0: f64, z1: f64, out: &mut Vec<Triangle>) {
+    let mm_per_px = v.width_mm / v.px_width.max(1) as f64;
+    let to_mm = |pt: &Point| [pt[0] * mm_per_px, (v.px_height as f64 - pt[1]) * mm_per_px];
+    let Some(layer) = v.geometry.get(index) else { return };
+    for shape in &layer.shapes {
+        let mm = Shape {
+            outer: shape.outer.iter().map(to_mm).collect(),
+            holes: shape.holes.iter().map(|h| h.iter().map(to_mm).collect()).collect(),
+        };
+        extrude(&mm, z0, z1, out);
+    }
+}
+
+/// Extruda formas em pixels (como as de `vectorize::trace_pixel_shapes`)
+/// entre `z0` e `z1`. `origin` = pixel que vira o canto (0, 0) da peça e
+/// `height_px` = altura da área em pixels (o Y é invertido).
+pub fn extrude_px_shapes(
+    shapes: &[Shape],
+    mm_per_px: f64,
+    origin: [f64; 2],
+    height_px: f64,
+    z0: f64,
+    z1: f64,
+    out: &mut Vec<Triangle>,
+) {
+    let to_mm = |pt: &Point| [(pt[0] - origin[0]) * mm_per_px, (height_px - (pt[1] - origin[1])) * mm_per_px];
+    for shape in shapes {
+        let mm = Shape {
+            outer: shape.outer.iter().map(to_mm).collect(),
+            holes: shape.holes.iter().map(|h| h.iter().map(to_mm).collect()).collect(),
+        };
+        extrude(&mm, z0, z1, out);
+    }
 }
 
 /// Área com sinal (fórmula do laço): positiva = sentido anti-horário.

@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
 use eframe::egui;
-use image::{RgbImage, RgbaImage};
+use image::{GrayImage, RgbImage, RgbaImage};
 
 use criador_modelos::colors::{self, Document};
 use criador_modelos::processing::{self, BwParams};
@@ -24,8 +24,8 @@ const PREVIEW_MAX_PX: f32 = 1400.0;
 /// Como transformar a imagem em documento.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Detection {
-    /// Detecta `count` cores (k-means).
-    Colors { count: usize },
+    /// Detecta as cores: `Some(n)` = até `n` cores na peça; `None` = automático.
+    Colors { count: Option<usize> },
     /// Corte claro/escuro: duas cores (fundo branco + preto).
     BlackWhite(BwParams),
 }
@@ -88,7 +88,7 @@ impl Worker {
 
         thread::spawn(move || {
             // Imagem redimensionada da última detecção: (image_id, max_side).
-            let mut rgb_cache: Option<((u64, u32), RgbImage)> = None;
+            let mut rgb_cache: Option<((u64, u32), Prepared)> = None;
 
             // `recv` bloqueia até chegar tarefa; termina quando a UI fecha.
             while let Ok(first) = job_rx.recv() {
@@ -128,15 +128,29 @@ impl Worker {
     }
 }
 
-fn run_detect(job: DetectJob, cache: &mut Option<((u64, u32), RgbImage)>) -> JobResult {
+/// Imagem pronta para detectar: cores (transparência misturada com branco)
+/// e, se houver, a transparência de cada pixel.
+struct Prepared {
+    rgb: RgbImage,
+    alpha: Option<GrayImage>,
+}
+
+fn run_detect(job: DetectJob, cache: &mut Option<((u64, u32), Prepared)>) -> JobResult {
     let key = (job.image_id, job.max_side);
     if cache.as_ref().map(|(k, _)| *k) != Some(key) {
-        *cache = Some((key, processing::prepare_rgb(&job.image, job.max_side)));
+        let prepared = Prepared {
+            rgb: processing::prepare_rgb(&job.image, job.max_side),
+            alpha: processing::prepare_alpha(&job.image, job.max_side),
+        };
+        *cache = Some((key, prepared));
     }
-    let rgb = &cache.as_ref().expect("preenchido acima").1;
+    let Prepared { rgb, alpha } = &cache.as_ref().expect("preenchido acima").1;
 
     let (doc, threshold_used) = match &job.detection {
-        Detection::Colors { count } => (Document::from_quantized(colors::quantize(rgb, *count)), None),
+        Detection::Colors { count } => {
+            let q = colors::quantize_with(rgb, alpha.as_ref(), *count);
+            (Document::from_quantized(q), None)
+        }
         Detection::BlackWhite(params) => {
             let bw = processing::to_black_and_white(&processing::to_gray(rgb), params);
             (Document::from_mask(&bw.mask), bw.threshold_used)

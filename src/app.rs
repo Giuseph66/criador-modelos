@@ -11,10 +11,11 @@
 mod canvas;
 mod mat;
 mod theme;
+mod view3d;
 mod widgets;
 
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,7 +24,8 @@ use image::RgbaImage;
 
 use criador_modelos::colors::{self, Document, Rgb8, hex};
 use criador_modelos::history::History;
-use criador_modelos::mesh::{self, MeshParams};
+use criador_modelos::mesh::{self, LayerMesh, MeshParams};
+use criador_modelos::model3mf;
 use criador_modelos::processing::{self, BwParams, ThresholdMode};
 use criador_modelos::vectorize::{CurveMode, VectorParams, VectorResult};
 
@@ -34,6 +36,8 @@ use widgets::{add_spool, field, ghost, inset, primary, secondary, section, segme
 
 /// Maior lado da textura usada para mostrar a imagem original.
 const ORIGINAL_PREVIEW_MAX: u32 = 2048;
+/// Máximo do controle "cores na peça".
+const MAX_PIECE_COLORS: usize = 24;
 /// Passos de desfazer guardados.
 const HISTORY_LIMIT: usize = 60;
 /// Cores sugeridas para "Nova cor" (vai alternando).
@@ -61,6 +65,7 @@ enum View {
     Original,
     Vector,
     Compare,
+    Model3d,
 }
 
 #[derive(Clone, Copy)]
@@ -87,6 +92,8 @@ struct LoadedImage {
 
 /// Último SVG pronto.
 struct Output {
+    /// Id da tarefa que gerou (a aba 3D usa para saber se a peça mudou).
+    id: u64,
     vector: VectorResult,
     texture: Option<egui::TextureHandle>,
 }
@@ -97,7 +104,8 @@ pub struct CriadorApp {
 
     // --- Detecção (imagem -> documento) ---
     mode: Mode,
-    color_count: usize,
+    /// Cores na peça: `None` = automático.
+    color_count: Option<usize>,
     bw: BwParams,
     max_side: u32,
     /// Última detecção pedida: (id da tarefa, imagem, resolução, método).
@@ -123,6 +131,7 @@ pub struct CriadorApp {
     output: Option<Output>,
 
     canvas: CanvasState,
+    viewer: view3d::Viewer3d,
     view: View,
     next_id: u64,
     status: String,
@@ -136,7 +145,7 @@ impl CriadorApp {
             worker: Worker::spawn(cc.egui_ctx.clone()),
             image: None,
             mode: Mode::Colors,
-            color_count: 4,
+            color_count: None,
             bw: BwParams::default(),
             max_side: processing::DEFAULT_MAX_SIDE,
             detect_sent: None,
@@ -154,6 +163,7 @@ impl CriadorApp {
             pending_render: None,
             output: None,
             canvas: CanvasState::default(),
+            viewer: view3d::Viewer3d::default(),
             view: View::Edit,
             next_id: 1,
             status: "Abra ou arraste uma imagem para começar.".into(),
@@ -358,7 +368,7 @@ impl CriadorApp {
                         self.pending_render = None;
                     }
                     let texture = preview.map(|img| ctx.load_texture("vetor", img, egui::TextureOptions::LINEAR));
-                    self.output = Some(Output { vector, texture });
+                    self.output = Some(Output { id, vector, texture });
                 }
             }
         }
@@ -428,27 +438,35 @@ impl CriadorApp {
         };
     }
 
-    fn export_stl(&mut self) {
+    /// Malhas 3D do resultado atual, ou `None` (com aviso) se não dá ainda.
+    fn meshes_for_export(&mut self) -> Option<Vec<LayerMesh>> {
         if !self.ready_output() {
-            return;
+            return None;
         }
-        let Some(out) = &self.output else { return };
+        let out = self.output.as_ref()?;
         if out.vector.geometry.iter().all(|g| g.shapes.is_empty()) {
             self.status = "Nada para exportar: todas as cores estão como fundo.".into();
-            return;
+            return None;
         }
-        let Some(path) = self.save_dialog("STL", "stl", "stl") else { return };
-        let Some(out) = &self.output else { return };
+        Some(mesh::build_meshes(&out.vector, &self.mesh_params()))
+    }
 
-        let params = MeshParams { stacked: self.render.stacked, ..self.mesh.clone() };
-        let meshes = mesh::build_meshes(&out.vector, &params);
-        let total: usize = meshes.iter().map(|m| m.triangles.len()).sum();
-        let size = format!(
+    /// "50,0 × 73,7 × 5,0 mm" da peça com `layers` camadas.
+    fn size_text(&self, layers: usize) -> String {
+        let Some(out) = &self.output else { return String::new() };
+        format!(
             "{:.1} × {:.1} × {:.1} mm",
             out.vector.width_mm,
             out.vector.height_mm,
-            params.total_height(meshes.len())
-        );
+            self.mesh_params().total_height(layers)
+        )
+    }
+
+    fn export_stl(&mut self) {
+        let Some(meshes) = self.meshes_for_export() else { return };
+        let Some(path) = self.save_dialog("STL", "stl", "stl") else { return };
+        let total: usize = meshes.iter().map(|m| m.triangles.len()).sum();
+        let size = self.size_text(meshes.len());
 
         let result = if self.stl_per_color {
             meshes.iter().enumerate().try_for_each(|(i, m)| {
@@ -462,6 +480,40 @@ impl CriadorApp {
             Ok(()) => format!("STL salvo ({total} triângulos, {size}) em {}", path.display()),
             Err(e) => format!("Erro ao salvar STL: {e}"),
         };
+    }
+
+    /// 3MF: um arquivo só, com uma parte por cor (nome e cor de cada uma).
+    fn export_3mf(&mut self) {
+        let Some(meshes) = self.meshes_for_export() else { return };
+        let Some(path) = self.save_dialog("3MF", "3mf", "3mf") else { return };
+        let size = self.size_text(meshes.len());
+        self.status = match write_3mf_file(&path, &meshes, &self.model_title()) {
+            Ok(()) => format!("3MF salvo ({} partes, {size}) em {}", meshes.len(), path.display()),
+            Err(e) => format!("Erro ao salvar 3MF: {e}"),
+        };
+    }
+
+    /// Grava um 3MF temporário e abre no programa padrão para .3mf (o
+    /// fatiador), para ver a peça na mesa da impressora.
+    fn open_in_slicer(&mut self) {
+        let Some(meshes) = self.meshes_for_export() else { return };
+        let dir = std::env::temp_dir().join("criador-modelos");
+        let path = dir.join(self.default_save_name("3mf"));
+        let result = std::fs::create_dir_all(&dir)
+            .and_then(|()| write_3mf_file(&path, &meshes, &self.model_title()))
+            .and_then(|()| open_with_system(&path));
+        self.status = match result {
+            Ok(()) => "Abrindo no fatiador. Escolha um filamento para cada parte.".into(),
+            Err(e) => format!("Não consegui abrir no fatiador ({e}). Use Exportar 3MF e abra o arquivo nele."),
+        };
+    }
+
+    /// Nome da peça dentro do 3MF (o nome do arquivo da imagem).
+    fn model_title(&self) -> String {
+        self.image
+            .as_ref()
+            .and_then(|i| i.path.file_stem())
+            .map_or_else(|| "modelo".into(), |s| s.to_string_lossy().into_owned())
     }
 
     fn apply_preset(&mut self, preset: Preset) {
@@ -716,6 +768,7 @@ impl CriadorApp {
                     (View::Original, icons::IMAGE, "Original"),
                     (View::Vector, icons::BEZIER_CURVE, "Vetor"),
                     (View::Compare, icons::COLUMNS, "Comparar"),
+                    (View::Model3d, icons::CUBE_FOCUS, "3D"),
                 ];
                 for (view, icon, label) in tabs {
                     if tab(ui, icon, label, self.view == view).clicked() {
@@ -733,6 +786,12 @@ impl CriadorApp {
                         .clicked()
                     {
                         self.export_stl();
+                    }
+                    if secondary(ui, icons::PRINTER, "Exportar 3MF")
+                        .on_hover_text("Peça para o fatiador: um arquivo, uma parte por cor (Ctrl+Shift+E)")
+                        .clicked()
+                    {
+                        self.export_3mf();
                     }
                     if secondary(ui, icons::FILE_SVG, "Salvar SVG")
                         .on_hover_text("Vetor para o slicer (Ctrl+S)")
@@ -765,11 +824,7 @@ impl CriadorApp {
                 true,
             );
             match self.mode {
-                Mode::Colors => {
-                    ui.add(egui::Slider::new(&mut self.color_count, 2..=12).text("cores")).on_hover_text(
-                        "Quantas cores detectar. Aumente se algum detalhe sumiu; diminua se uma cor se dividiu em várias",
-                    );
-                }
+                Mode::Colors => self.color_count_ui(ui),
                 Mode::BlackWhite => self.bw_controls(ui),
             }
             ui.add(egui::Slider::new(&mut self.max_side, 200..=3000).text("resolução").suffix(" px").step_by(100.0))
@@ -864,6 +919,42 @@ impl CriadorApp {
         ui.add_space(10.0);
     }
 
+    /// Quantas cores: automático (padrão) ou escolhido no controle.
+    fn color_count_ui(&mut self, ui: &mut egui::Ui) {
+        let detected = self.doc.as_ref().map(|d| d.entries.iter().filter(|e| !e.background).count());
+        let mut auto = self.color_count.is_none();
+        segmented(
+            ui,
+            &mut auto,
+            &[(true, icons::MAGIC_WAND, "Automático"), (false, icons::SLIDERS_HORIZONTAL, "Escolher")],
+            true,
+        );
+        match (auto, self.color_count) {
+            (true, Some(_)) => self.color_count = None,
+            // Começa do número que o automático achou.
+            (false, None) => self.color_count = Some(detected.unwrap_or(6).clamp(2, MAX_PIECE_COLORS)),
+            _ => {}
+        }
+        match &mut self.color_count {
+            Some(n) => {
+                ui.add(egui::Slider::new(n, 2..=MAX_PIECE_COLORS).text("cores na peça")).on_hover_text(
+                    "Quantas cores a peça terá (o fundo não conta). Aumente se algum detalhe sumiu; \
+                     diminua se uma cor se dividiu em várias",
+                );
+            }
+            None => {
+                let text = match detected {
+                    Some(n) if !self.detecting => format!("{n} cores encontradas na peça"),
+                    _ => "Procurando as cores…".into(),
+                };
+                ui.label(muted(text).size(12.0)).on_hover_text(
+                    "Separa as cores que o olho distingue e junta tons quase iguais. \
+                     Se a imagem tem fundo transparente, ele vira o fundo sozinho.",
+                );
+            }
+        }
+    }
+
     fn bw_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label(muted("Partir de"));
@@ -942,6 +1033,13 @@ impl CriadorApp {
             }
             View::Original => mat::board(ui, self.image.as_ref().map(|i| &i.texture)),
             View::Vector => mat::board(ui, self.output.as_ref().and_then(|o| o.texture.as_ref())),
+            View::Model3d => {
+                let source = self.output.as_ref().map(|o| (o.id, &o.vector));
+                let params = MeshParams { stacked: self.render.stacked, ..self.mesh.clone() };
+                if let view3d::Action::OpenInSlicer = self.viewer.ui(ui, source, &params) {
+                    self.open_in_slicer();
+                }
+            }
             View::Compare => mat::compare(
                 ui,
                 &[
@@ -994,6 +1092,10 @@ impl CriadorApp {
         }
         if ctx.input_mut(|i| i.consume_key(cmd, Key::S)) {
             self.save_svg();
+        }
+        // Ctrl+Shift+E antes de Ctrl+E (o Ctrl+E também aceitaria com Shift).
+        if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::E)) {
+            self.export_3mf();
         }
         if ctx.input_mut(|i| i.consume_key(cmd, Key::E)) {
             self.export_stl();
@@ -1095,8 +1197,32 @@ fn write_files(base: &Path, files: &[(String, &str)], what: &str) -> String {
     format!("{} {what} salvas em {}", files.len(), dir.display())
 }
 
-fn write_stl_file(path: &Path, triangles: &[mesh::Triangle]) -> std::io::Result<()> {
+fn write_stl_file(path: &Path, triangles: &[mesh::Triangle]) -> io::Result<()> {
     mesh::write_stl(triangles, BufWriter::new(File::create(path)?))
+}
+
+fn write_3mf_file(path: &Path, meshes: &[LayerMesh], title: &str) -> io::Result<()> {
+    model3mf::write_3mf(meshes, title, BufWriter::new(File::create(path)?))
+}
+
+/// Abre o arquivo no programa padrão do sistema (para .3mf, o fatiador).
+fn open_with_system(path: &Path) -> io::Result<()> {
+    use std::process::Command;
+    // `cfg!` escolhe o comando conforme o sistema para o qual compilamos.
+    let mut cmd = if cfg!(target_os = "windows") {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    } else if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else {
+        Command::new("xdg-open")
+    };
+    let mut child = cmd.arg(path).spawn()?;
+    // Espera o processo terminar numa thread à parte (sem travar a janela),
+    // para ele não ficar como "processo zumbi".
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 impl eframe::App for CriadorApp {
@@ -1135,3 +1261,4 @@ impl eframe::App for CriadorApp {
         self.sync_jobs();
     }
 }
+

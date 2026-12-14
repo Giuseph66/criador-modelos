@@ -17,11 +17,13 @@ agora:  imagem → Criador de Modelos (SVG ou STL) → slicer
 
 ## O que ele faz
 
-- **Detecta as cores** principais da imagem (ou separa em preto e branco). Cada cor vira uma camada.
+- **Detecta as cores** da imagem sozinho (ou separa em preto e branco). Fundo transparente vira fundo; cada cor vira uma camada.
 - **Edição à mão**: pincel, borracha, balde de tinta, conta-gotas, cores novas, juntar cores. Desfazer e refazer com `Ctrl+Z` / `Ctrl+Y`.
 - **Tamanho real**: a área de edição é uma base de corte com grade e réguas em milímetros, ligadas à largura que você vai exportar, e cotas da peça.
 - **Exporta SVG** com tamanho físico em mm (o slicer importa na escala certa), um SVG por cor, ou o PNG editado.
 - **Exporta STL** já extrudado: base sólida e cada cor como um degrau de relevo. Opcionalmente, um STL por cor para impressão multicor.
+- **Exporta 3MF**: um arquivo só, uma parte por cor, com nome e cor. O botão **Ver no fatiador** abre no fatiador padrão do sistema para `.3mf` (testado no OrcaSlicer 2.3: chega como uma peça com uma parte por cor).
+- **Visualização 3D**: a peça girando com o mouse, com vistas prontas e botões para girar 90° em X, Y e Z.
 - Gratuito e de código aberto ([MIT](LICENSE)).
 
 ## Exemplo: o pelicano
@@ -51,10 +53,22 @@ cargo run --release -- foto.png  # abre já com uma imagem
 
 O executável fica em `target/release/criador_modelos`. Funciona em Linux (Wayland e X11), Windows e macOS.
 
-Sem interface, pela linha de comando (preto e branco, 50 mm de largura):
+No Linux, para virar um aplicativo no menu (com o ícone do pelicano), sem sudo:
 
 ```bash
+cargo build --release
+./packaging/linux/instalar.sh
+```
+
+O script copia o executável para `~/.local/bin/criador-modelos`, instala o ícone e cria o atalho no menu. Para atualizar depois de mudar o código, rode os dois comandos de novo.
+
+Sem interface, pela linha de comando:
+
+```bash
+# preto e branco, 50 mm de largura
 cargo run --release --example converter -- foto.png saida.svg 50
+# cores automáticas: gera cores.png, vetor.svg, modelo.3mf e prévias 3D
+cargo run --release --example modelo -- foto.png pasta_saida auto 50
 ```
 
 ## Como usar
@@ -62,7 +76,7 @@ cargo run --release --example converter -- foto.png saida.svg 50
 **Abrir → detectar → editar → exportar.** Abra pelo botão, com `Ctrl+O` ou arrastando a imagem para a janela.
 
 ### Detecção
-- **Cores**: escolha quantas cores detectar. A cor que mais aparece na borda vira fundo automaticamente.
+- **Cores**: no **Automático** o app separa as cores que o olho distingue e junta tons quase iguais. Em **Escolher** você define quantas cores a peça terá. Se a imagem tem fundo transparente, ele vira fundo; se não tem, vira fundo a cor que mais aparece na borda.
 - **Preto e branco**: corte automático (Otsu), manual, ou adaptativo para fotos com luz irregular.
 
 ### Ferramentas
@@ -85,7 +99,11 @@ Com **Empilhar camadas** ligado, cada camada também preenche a área das que es
 ### Exportar
 - **Salvar SVG** (`Ctrl+S`): a largura em mm é a largura do desenho (as margens vazias são cortadas).
 - **Exportar STL** (`Ctrl+E`): defina a espessura da **base** e a altura de cada degrau de **relevo** em *Medidas*.
+- **Exportar 3MF** (`Ctrl+Shift+E`): uma peça com uma parte por cor. No fatiador, escolha um filamento para cada parte.
 - Menu `…`: um SVG por cor, ou o PNG com as cores editadas.
+
+### 3D
+A aba **3D** mostra a peça como vai sair: arraste para girar, role para aproximar e dê clique duplo para recentralizar. As vistas **Diagonal, Cima, Baixo, Frente e Lado** são atalhos. Os botões **Girar 90° X, Y, Z** giram a peça em torno do próprio eixo; dois cliques seguidos viram 180°. **Ver no fatiador** grava um 3MF temporário e abre no fatiador instalado.
 
 Dica: traços com menos de ~1 mm (cerca de 2 larguras de bico) costumam sumir no fatiamento.
 
@@ -93,14 +111,16 @@ Dica: traços com menos de ~1 mm (cerca de 2 larguras de bico) costumam sumir no
 
 | Etapa | Onde | O que faz |
 |---|---|---|
-| Preparar | `processing.rs` → `prepare_rgb` | Transparência vira branco; reduz imagens grandes e amplia pequenas até 4× (bordas mais lisas) |
-| Cores | `colors.rs` → `quantize` | k-means (com início k-means++) agrupa os pixels em N cores |
+| Preparar | `processing.rs` → `prepare_rgb`, `prepare_alpha` | Reduz imagens grandes e amplia pequenas até 4× (bordas mais lisas); guarda a transparência à parte |
+| Cores | `colors.rs` → `quantize_with` | k-means em OKLab (espaço de cor perceptual) cria muitos grupos, os parecidos são juntados, e misturas de borda e pontinhos soltos são limpos |
 | Preto e branco | `processing.rs` → `to_black_and_white` | Desfoque + limiar fixo, Otsu ou adaptativo (Bradley-Roth) |
 | Editar | `colors.rs` → `Document` | Cada pixel aponta para uma cor da paleta; pincel, balde, juntar, cor nova |
 | Camadas | `colors.rs` → `build_layers` | Cores iguais viram uma camada (máscara), empilhadas ou não |
 | Vetorizar | `vectorize.rs` | Corta margens, fecha furinhos e traça curvas Bézier com [visioncortex](https://github.com/visioncortex/visioncortex) |
 | Prévia | `worker.rs` → `render_svg` | Renderiza o próprio SVG com `resvg`: o que aparece é o que vai para o slicer |
 | 3D | `mesh.rs` | Triangula cada forma (`earcut`), extruda tampa, fundo e paredes e grava STL binário |
+| 3MF | `model3mf.rs` | Malha indexada por camada + XML do 3MF, dentro de um ZIP escrito à mão (`flate2` + `crc32fast`) |
+| Prévia 3D | `render3d.rs` | Rasterização por software com z-buffer e luz de Lambert: sem placa de vídeo, testável |
 
 Detecção e vetorização rodam numa thread separada, então a janela não trava enquanto você ajusta.
 
@@ -114,18 +134,22 @@ src/
   processing.rs   imagem → máscara preto e branco
   vectorize.rs    máscara → SVG em mm + polígonos
   mesh.rs         polígonos → sólido 3D → STL
+  model3mf.rs     sólidos → 3MF (uma parte por cor)
+  render3d.rs     desenho 3D por software (z-buffer)
   worker.rs       detecção e vetorização em segundo plano
   main.rs         ponto de entrada
   app.rs          interface: estado, ações, painéis
   app/canvas.rs   área de edição e ferramentas
   app/mat.rs      base de corte: grade em mm, réguas, cotas
+  app/view3d.rs   aba 3D: câmera, giros, vistas
   app/widgets.rs  botões, abas, controle segmentado, carretéis
   app/theme.rs    paleta, fontes e ícones
 examples/
-  converter.rs    versão de linha de comando
+  converter.rs    versão de linha de comando (preto e branco)
+  modelo.rs       pipeline completo: cores, SVG, 3MF e prévias 3D em PNG
 ```
 
-`cargo test` roda 25 testes do núcleo: detecção de cores, pincel e balde, desfazer, vetorização com furos e o volume das malhas STL.
+`cargo test` roda 33 testes do núcleo: detecção de cores (com transparência), pincel e balde, desfazer, vetorização com furos, volume das malhas STL, o ZIP do 3MF e o desenho 3D.
 
 ### Visual
 
@@ -148,8 +172,6 @@ O projeto nasceu como estudo de Rust. Conceitos que aparecem no código, do mais
 ## Próximos passos
 
 - Base de chaveiro automática (contorno com margem e furo da argola).
-- Exportar 3MF com as cores já atribuídas.
-- Prévia 3D dentro do app.
 - Reordenar camadas e escolher a altura de cada uma.
 
 ## Licença e créditos

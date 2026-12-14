@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Criador de Modelos
+GenericName=Imagem para SVG e STL
+Comment=Da imagem ao SVG e ao STL para impressão 3D
+Exec=criador-modelos %f
+Icon=criador-modelos
+Terminal=false
+Categories=Graphics;2DGraphics;VectorGraphics;3DGraphics;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;image/gif;
+Keywords=svg;stl;chaveiro;impressão 3D;vetorizar;
+StartupWMClass=criador-modelos

@@ -1,7 +1,8 @@
 //! Cores e documento editável.
 //!
 //! Fluxo:
-//! 1. `quantize`     — k-means agrupa os pixels da imagem em N cores.
+//! 1. `quantize_with` — detecta as cores (k-means em OKLab + junta as
+//!    parecidas); a parte transparente da imagem vira fundo.
 //! 2. `Document`     — a imagem editável: cada pixel aponta para uma cor da
 //!    paleta. Pincel, balde, juntar e adicionar cores mexem aqui.
 //! 3. `build_layers` — cores iguais viram uma camada; cada camada vira uma
@@ -23,10 +24,10 @@ pub fn hex(c: Rgb8) -> String {
 }
 
 // =====================================================================
-// Detecção de cores (k-means)
+// Detecção de cores
 // =====================================================================
 
-/// Resultado do k-means: cada pixel aponta para uma cor da paleta.
+/// Resultado da detecção: cada pixel aponta para uma cor da paleta.
 pub struct Quantized {
     pub width: u32,
     pub height: u32,
@@ -34,27 +35,71 @@ pub struct Quantized {
     pub labels: Vec<u8>,
     /// Cores detectadas, da mais comum para a menos comum.
     pub palette: Vec<Rgb8>,
-    /// Cor que mais aparece na borda — provavelmente o fundo.
+    /// Cor de fundo: a parte transparente da imagem ou, se não houver
+    /// transparência, a cor que mais aparece na borda.
     pub background: usize,
 }
 
 const MAX_SAMPLES: usize = 60_000;
 const MAX_ITERATIONS: usize = 20;
-/// Cores que ocupam menos que isso da imagem são absorvidas pela mais próxima.
-const MIN_COVERAGE: f32 = 0.002;
+/// Quantos grupos o k-means cria antes de juntar os parecidos (modo automático).
+const OVERSEGMENT: usize = 32;
+/// Modo automático: cores mais próximas que isso (distância OKLab x100,
+/// com o matiz pesando em dobro) viram uma só. ~2 é o mínimo que o olho
+/// percebe; 9 separa tons claramente diferentes (marrom do cabelo x marrom
+/// da bota) sem dividir sombras suaves em várias cores.
+const AUTO_MERGE_DISTANCE: f32 = 9.0;
+/// Limite de cores no modo automático.
+pub const AUTO_MAX_COLORS: usize = 16;
+/// Cores que ocupam menos que isso *da peça* (sem contar o fundo
+/// transparente) são absorvidas pela mais próxima.
+const MIN_COVERAGE: f32 = 0.001;
+/// Pixel com alfa abaixo disso é transparente (vira fundo).
+pub const ALPHA_CUTOFF: u8 = 128;
 
-type Px = [f32; 3];
+/// Cor no espaço OKLab (x100): L = claridade, a = verde↔vermelho,
+/// b = azul↔amarelo. Nesse espaço a distância entre duas cores acompanha
+/// o quanto o olho as acha diferentes — em RGB, verde-oliva e marrom
+/// ficam "perto" e o k-means mistura os dois.
+type Lab = [f32; 3];
 
-/// Distância entre cores. Os pesos aproximam a percepção humana
-/// (o olho é mais sensível ao verde).
-fn dist2(a: &Px, b: &Px) -> f32 {
-    let dr = a[0] - b[0];
-    let dg = a[1] - b[1];
-    let db = a[2] - b[2];
-    2.0 * dr * dr + 4.0 * dg * dg + 3.0 * db * db
+/// Tabela sRGB (0..255) -> luz linear (0..1). Calcular `powf` para cada
+/// pixel seria lento; com a tabela é só uma consulta.
+fn linear_table() -> [f32; 256] {
+    std::array::from_fn(|i| {
+        let c = i as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    })
 }
 
-fn nearest(centers: &[Px], p: &Px) -> usize {
+/// Peso extra do matiz (eixos a e b) na distância entre cores.
+///
+/// Em OKLab puro, verde-oliva escuro e marrom da mesma claridade ficam a só
+/// ~7 de distância, e o modo automático junta os dois — mas o olho vê
+/// "verde" e "marrom", cores diferentes. Já sombras do mesmo matiz (marrom
+/// claro x marrom médio) diferem na claridade. Dobrar o peso do matiz
+/// separa cores de nome diferente sem picotar sombras.
+const CHROMA_WEIGHT: f32 = 2.0;
+
+/// sRGB -> OKLab (fórmulas de Björn Ottosson), escalado por 100, com os
+/// eixos de matiz multiplicados por `CHROMA_WEIGHT`.
+fn to_oklab(table: &[f32; 256], c: [u8; 3]) -> Lab {
+    let [r, g, b] = c.map(|v| table[v as usize]);
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [
+        100.0 * (0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s),
+        100.0 * CHROMA_WEIGHT * (1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s),
+        100.0 * CHROMA_WEIGHT * (0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s),
+    ]
+}
+
+fn dist2(a: &Lab, b: &Lab) -> f32 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
+fn nearest(centers: &[Lab], p: &Lab) -> usize {
     let mut best = 0;
     let mut best_d = f32::MAX;
     for (i, c) in centers.iter().enumerate() {
@@ -65,10 +110,6 @@ fn nearest(centers: &[Px], p: &Px) -> usize {
         }
     }
     best
-}
-
-fn to_px(p: &image::Rgb<u8>) -> Px {
-    [p.0[0] as f32, p.0[1] as f32, p.0[2] as f32]
 }
 
 fn argmax(values: &[usize]) -> usize {
@@ -85,60 +126,91 @@ fn count_labels(labels: &[u8], n: usize) -> Vec<usize> {
     counts
 }
 
-/// Agrupa os pixels da imagem em até `count` cores (k-means).
+/// Agrupa os pixels da imagem em até `count` cores (imagem sem transparência).
 pub fn quantize(img: &RgbImage, count: usize) -> Quantized {
-    let count = count.clamp(1, MAX_COLORS);
+    quantize_with(img, None, Some(count))
+}
+
+/// Detecta as cores da imagem.
+///
+/// - `alpha`: transparência de cada pixel (mesmo tamanho de `img`). Pixels
+///   transparentes viram uma cor de fundo própria e não entram na conta,
+///   assim todas as cores pedidas ficam para a peça.
+/// - `count`: `Some(n)` = exatamente até `n` cores na peça; `None` =
+///   automático (junta só as cores que o olho não separa).
+///
+/// Como funciona:
+/// 1. k-means em OKLab cria muitos grupos pequenos (mais do que o pedido);
+/// 2. os grupos mais parecidos são juntados até sobrar o número pedido;
+/// 3. cada pixel recebe a cor mais próxima;
+/// 4. pontinhos soltos (misturas de borda) são limpos.
+pub fn quantize_with(img: &RgbImage, alpha: Option<&GrayImage>, count: Option<usize>) -> Quantized {
     let (w, h) = img.dimensions();
-    let total = (w as usize * h as usize).max(1);
+    let table = linear_table();
+    let lab: Vec<Lab> = img.pixels().map(|p| to_oklab(&table, p.0)).collect();
 
-    // Para achar os centros basta uma amostra; classificar usa todos os pixels.
-    let step = (total / MAX_SAMPLES).max(1);
-    let samples: Vec<Px> = img.pixels().step_by(step).map(to_px).collect();
+    // `opaque[i]` = o pixel faz parte da peça.
+    let opaque: Vec<bool> = match alpha {
+        Some(a) if a.dimensions() == (w, h) => a.pixels().map(|p| p.0[0] >= ALPHA_CUTOFF).collect(),
+        _ => vec![true; lab.len()],
+    };
+    let piece_px = opaque.iter().filter(|&&o| o).count();
+    let has_transparency = piece_px < lab.len();
 
-    let mut centers = init_centers(&samples, count);
-    for _ in 0..MAX_ITERATIONS {
-        let mut sums = vec![[0f64; 3]; centers.len()];
-        let mut counts = vec![0usize; centers.len()];
-        for s in &samples {
-            let i = nearest(&centers, s);
-            for (sum, &v) in sums[i].iter_mut().zip(s) {
-                *sum += v as f64;
-            }
-            counts[i] += 1;
-        }
-        let mut moved = 0.0f32;
-        for (i, center) in centers.iter_mut().enumerate() {
-            if counts[i] == 0 {
-                continue;
-            }
-            let n = counts[i] as f64;
-            let new = [(sums[i][0] / n) as f32, (sums[i][1] / n) as f32, (sums[i][2] / n) as f32];
-            moved = moved.max(dist2(center, &new));
-            *center = new;
-        }
-        if moved < 1.0 {
+    // Imagem toda transparente: só fundo.
+    if piece_px == 0 {
+        return Quantized {
+            width: w,
+            height: h,
+            labels: vec![0; lab.len()],
+            palette: vec![[255, 255, 255]],
+            background: 0,
+        };
+    }
+
+    // Reserva uma cor para o fundo transparente.
+    let budget = MAX_COLORS - usize::from(has_transparency);
+    let target = count.map(|n| n.clamp(1, budget));
+
+    // 1. k-means com sobra de grupos, numa amostra dos pixels da peça.
+    let step = (piece_px / MAX_SAMPLES).max(1);
+    let samples: Vec<Lab> =
+        lab.iter().zip(&opaque).filter(|&(_, &o)| o).map(|(p, _)| *p).step_by(step).collect();
+    let k0 = match target {
+        Some(n) => (n * 3).max(OVERSEGMENT),
+        None => OVERSEGMENT,
+    }
+    .min(budget);
+    let (centers, weights) = kmeans(&samples, k0);
+
+    // 2. Junta os grupos parecidos.
+    let mut centers = merge_similar(centers, weights, target);
+
+    // 3. Cada pixel da peça recebe a cor mais próxima.
+    let bg_label = centers.len() as u8; // provisório: fundo depois das cores
+    let mut labels: Vec<u8> =
+        lab.iter().zip(&opaque).map(|(p, &o)| if o { nearest(&centers, p) as u8 } else { bg_label }).collect();
+
+    // 4. Limpa pontinhos e descarta cores desprezíveis ou que só existem
+    //    na borda entre duas outras (repete: ao sumir uma, outra pode mudar).
+    despeckle(&mut labels, w as usize, h as usize, bg_label);
+    for _ in 0..3 {
+        let keep = colors_to_keep(&labels, w as usize, h as usize, centers.len(), piece_px);
+        if keep.len() == centers.len() {
             break;
         }
-    }
-
-    // Classifica todos os pixels; descarta cores desprezíveis e reclassifica.
-    let classify = |centers: &[Px]| -> Vec<u8> {
-        img.pixels().map(|p| nearest(centers, &to_px(p)) as u8).collect()
-    };
-    let mut labels = classify(&centers);
-    let counts = count_labels(&labels, centers.len());
-    let min = (total as f32 * MIN_COVERAGE) as usize;
-    let mut keep: Vec<usize> = (0..centers.len()).filter(|&i| counts[i] > min).collect();
-    if keep.is_empty() {
-        keep.push(argmax(&counts));
-    }
-    if keep.len() < centers.len() {
         centers = keep.iter().map(|&i| centers[i]).collect();
-        labels = classify(&centers);
+        let bg_new = centers.len() as u8;
+        labels = lab
+            .iter()
+            .zip(&opaque)
+            .map(|(p, &o)| if o { nearest(&centers, p) as u8 } else { bg_new })
+            .collect();
+        despeckle(&mut labels, w as usize, h as usize, bg_new);
     }
 
-    // Cor final de cada grupo = média real dos seus pixels.
-    let n = centers.len();
+    // Cor final de cada grupo = média real (em RGB) dos seus pixels.
+    let n = centers.len() + usize::from(has_transparency);
     let mut sums = vec![[0u64; 3]; n];
     let mut counts = vec![0usize; n];
     for (p, &l) in img.pixels().zip(&labels) {
@@ -159,21 +231,192 @@ pub fn quantize(img: &RgbImage, count: usize) -> Quantized {
         *l = remap[*l as usize];
     }
 
+    let transparent = has_transparency.then_some(n - 1); // índice antigo do fundo
     let palette: Vec<Rgb8> = order
         .iter()
         .map(|&i| {
+            if Some(i) == transparent {
+                return [255, 255, 255]; // fundo transparente aparece branco
+            }
             let c = counts[i].max(1) as u64;
             [(sums[i][0] / c) as u8, (sums[i][1] / c) as u8, (sums[i][2] / c) as u8]
         })
         .collect();
-    let background = border_majority(&labels, w as usize, h as usize, palette.len());
+    let background = match transparent {
+        Some(old) => remap[old] as usize,
+        None => border_majority(&labels, w as usize, h as usize, palette.len()),
+    };
 
     Quantized { width: w, height: h, labels, palette, background }
 }
 
+/// k-means simples. Devolve os centros e quantas amostras caíram em cada um
+/// (centros vazios são descartados).
+fn kmeans(samples: &[Lab], k: usize) -> (Vec<Lab>, Vec<usize>) {
+    let mut centers = init_centers(samples, k.max(1));
+    let mut counts = vec![0usize; centers.len()];
+    for _ in 0..MAX_ITERATIONS {
+        let mut sums = vec![[0f64; 3]; centers.len()];
+        counts = vec![0usize; centers.len()];
+        for s in samples {
+            let i = nearest(&centers, s);
+            for (sum, &v) in sums[i].iter_mut().zip(s) {
+                *sum += v as f64;
+            }
+            counts[i] += 1;
+        }
+        let mut moved = 0.0f32;
+        for (i, center) in centers.iter_mut().enumerate() {
+            if counts[i] == 0 {
+                continue;
+            }
+            let n = counts[i] as f64;
+            let new = [(sums[i][0] / n) as f32, (sums[i][1] / n) as f32, (sums[i][2] / n) as f32];
+            moved = moved.max(dist2(center, &new));
+            *center = new;
+        }
+        if moved < 0.01 {
+            break;
+        }
+    }
+    centers.into_iter().zip(counts).filter(|&(_, n)| n > 0).unzip()
+}
+
+/// Junta grupos de cor, sempre o par "mais barato" primeiro.
+///
+/// - Com número pedido (`target`): custo de Ward = quanto a junção piora o
+///   agrupamento. Grupos pequenos e parecidos (misturas de borda) somem
+///   primeiro; cores grandes e diferentes ficam.
+/// - Automático: junta pela distância pura até a mais próxima passar de
+///   `AUTO_MERGE_DISTANCE`. Uma cor pequena porém bem diferente (a pedra
+///   roxa do cajado) sobrevive, porque está longe de todas.
+fn merge_similar(mut centers: Vec<Lab>, mut weights: Vec<usize>, target: Option<usize>) -> Vec<Lab> {
+    let limit = target.unwrap_or(AUTO_MAX_COLORS);
+    let auto = target.is_none();
+    while centers.len() > 1 {
+        let mut best = (0, 1, f32::MAX, f32::MAX); // (i, j, custo, distância²)
+        for i in 0..centers.len() {
+            for j in i + 1..centers.len() {
+                let d2 = dist2(&centers[i], &centers[j]);
+                let cost = if auto {
+                    d2
+                } else {
+                    let (a, b) = (weights[i] as f32, weights[j] as f32);
+                    a * b / (a + b) * d2
+                };
+                if cost < best.2 {
+                    best = (i, j, cost, d2);
+                }
+            }
+        }
+        let (i, j, _, d2) = best;
+        let close_enough = auto && d2 < AUTO_MERGE_DISTANCE * AUTO_MERGE_DISTANCE;
+        if centers.len() <= limit && !close_enough {
+            break;
+        }
+        // Novo centro = média ponderada pelo número de pixels.
+        let (a, b) = (weights[i] as f32, weights[j] as f32);
+        let t = b / (a + b).max(1.0);
+        let other = centers[j];
+        for (c, o) in centers[i].iter_mut().zip(other) {
+            *c += (o - *c) * t;
+        }
+        weights[i] += weights[j];
+        centers.remove(j);
+        weights.remove(j);
+    }
+    centers
+}
+
+/// Cor que ocupa menos que isso da peça e é quase toda borda é "mistura".
+const MIX_MAX_COVERAGE: f32 = 0.02;
+/// Fração de pixels de borda a partir da qual a cor é considerada mistura.
+const MIX_EDGE_FRACTION: f32 = 0.6;
+
+/// Quais das `n` cores ficam. Saem:
+/// - as desprezíveis (menos de `MIN_COVERAGE` da peça);
+/// - as "misturas de borda": quando a imagem é reduzida (ou tem
+///   antisserrilhado), o pixel entre o preto do contorno e o bege vira um
+///   marrom-acinzentado que não existe no desenho. Essas cores formam só
+///   faixas finas: quase todo pixel delas encosta em outra cor. Uma cor
+///   pequena de verdade (um olho, uma pedra) tem miolo.
+fn colors_to_keep(labels: &[u8], w: usize, h: usize, n: usize, piece_px: usize) -> Vec<usize> {
+    let mut total = vec![0usize; n];
+    let mut edge = vec![0usize; n];
+    for y in 0..h {
+        for x in 0..w {
+            let l = labels[y * w + x] as usize;
+            if l >= n {
+                continue; // fundo transparente
+            }
+            total[l] += 1;
+            let differs = |nx: usize, ny: usize| labels[ny * w + nx] as usize != l;
+            let border = (x > 0 && differs(x - 1, y))
+                || (x + 1 < w && differs(x + 1, y))
+                || (y > 0 && differs(x, y - 1))
+                || (y + 1 < h && differs(x, y + 1));
+            if border {
+                edge[l] += 1;
+            }
+        }
+    }
+    let piece = piece_px.max(1) as f32;
+    let keep: Vec<usize> = (0..n)
+        .filter(|&i| {
+            let coverage = total[i] as f32 / piece;
+            let edge_fraction = edge[i] as f32 / total[i].max(1) as f32;
+            let is_mix = coverage < MIX_MAX_COVERAGE && edge_fraction > MIX_EDGE_FRACTION;
+            coverage >= MIN_COVERAGE && !is_mix
+        })
+        .collect();
+    if keep.is_empty() { vec![argmax(&total)] } else { keep }
+}
+
+/// Limpa pontinhos e linhas de 1 pixel (misturas que aparecem na borda
+/// entre duas cores): se quase nenhum vizinho tem a mesma cor do pixel,
+/// ele passa para a cor mais comum ao redor. O fundo transparente
+/// (`keep`) nunca muda e não "contamina" ninguém.
+fn despeckle(labels: &mut [u8], w: usize, h: usize, keep: u8) {
+    let src = labels.to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let own = src[i];
+            if own == keep {
+                continue;
+            }
+            // Conta as cores da janela 3x3 (no máximo 9 cores diferentes).
+            let mut seen: [(u8, u8); 9] = [(0, 0); 9];
+            let mut len = 0;
+            for ny in y.saturating_sub(1)..(y + 2).min(h) {
+                for nx in x.saturating_sub(1)..(x + 2).min(w) {
+                    let l = src[ny * w + nx];
+                    if l == keep {
+                        continue;
+                    }
+                    match seen[..len].iter_mut().find(|(c, _)| *c == l) {
+                        Some((_, n)) => *n += 1,
+                        None => {
+                            seen[len] = (l, 1);
+                            len += 1;
+                        }
+                    }
+                }
+            }
+            let own_count = seen[..len].iter().find(|(c, _)| *c == own).map_or(0, |s| s.1);
+            if own_count <= 3
+                && let Some(&(best, n)) = seen[..len].iter().max_by_key(|s| s.1)
+                && n > own_count
+            {
+                labels[i] = best;
+            }
+        }
+    }
+}
+
 /// k-means++: escolhe centros iniciais espalhados (cada novo centro tende a
 /// ser uma cor distante das já escolhidas). Gerador fixo = resultado repetível.
-fn init_centers(samples: &[Px], k: usize) -> Vec<Px> {
+fn init_centers(samples: &[Lab], k: usize) -> Vec<Lab> {
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut random = move || {
         // xorshift64: gerador pseudoaleatório simples.
@@ -602,6 +845,32 @@ mod tests {
 
     fn index_of(doc: &Document, color: Rgb8) -> usize {
         doc.entries.iter().position(|e| e.original == color).unwrap()
+    }
+
+    /// Fundo transparente; dentro, cores pequenas mas bem diferentes.
+    #[test]
+    fn transparencia_vira_fundo_e_cores_pequenas_sobrevivem() {
+        // 100x100: verde-oliva grande, marrom grande, roxo pequeno (2% da peça).
+        let img = RgbImage::from_fn(100, 100, |x, y| match (x, y) {
+            (20..50, 20..80) => Rgb([120, 140, 50]),
+            (50..80, 20..80) if (60..66).contains(&x) && (40..46).contains(&y) => Rgb([150, 90, 220]),
+            (50..80, 20..80) => Rgb([140, 85, 40]),
+            _ => Rgb([0, 0, 0]),
+        });
+        let alpha = GrayImage::from_fn(100, 100, |x, y| {
+            image::Luma([if (20..80).contains(&x) && (20..80).contains(&y) { 255 } else { 0 }])
+        });
+        let q = quantize_with(&img, Some(&alpha), None);
+        let doc = Document::from_quantized(q);
+        // Fundo = área transparente (o preto "escondido" não vira cor).
+        let bg = doc.background_index().unwrap();
+        assert_eq!(doc.label_at(5, 5), Some(bg));
+        assert!(!doc.entries.iter().any(|e| e.color == [0, 0, 0]));
+        // Três cores na peça: verde, marrom e o roxo pequeno.
+        let piece: Vec<_> = doc.entries.iter().filter(|e| !e.background).collect();
+        assert_eq!(piece.len(), 3, "{:?}", piece);
+        let l = doc.label_at(62, 42).unwrap();
+        assert_eq!(doc.entries[l].color, [150, 90, 220]);
     }
 
     #[test]

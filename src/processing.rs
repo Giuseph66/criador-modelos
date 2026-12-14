@@ -70,13 +70,35 @@ pub fn prepare_rgb(original: &RgbaImage, max_side: u32) -> RgbImage {
     });
 
     let (w, h) = flat.dimensions();
-    let scale = (max_side as f32 / w.max(h) as f32).min(MAX_UPSCALE);
-    if (scale - 1.0).abs() <= 0.01 {
+    let (nw, nh) = scaled_size(w, h, max_side);
+    if (nw, nh) == (w, h) {
         return flat;
     }
-    let nw = ((w as f32 * scale).round() as u32).max(1);
-    let nh = ((h as f32 * scale).round() as u32).max(1);
     imageops::resize(&flat, nw, nh, imageops::FilterType::Triangle)
+}
+
+/// Transparência da imagem no mesmo tamanho que `prepare_rgb` devolve.
+/// `None` se a imagem é toda opaca (nada a separar).
+pub fn prepare_alpha(original: &RgbaImage, max_side: u32) -> Option<GrayImage> {
+    if original.pixels().all(|p| p.0[3] == 255) {
+        return None;
+    }
+    let alpha = GrayImage::from_fn(original.width(), original.height(), |x, y| Luma([original.get_pixel(x, y).0[3]]));
+    let (w, h) = alpha.dimensions();
+    let (nw, nh) = scaled_size(w, h, max_side);
+    if (nw, nh) == (w, h) {
+        return Some(alpha);
+    }
+    Some(imageops::resize(&alpha, nw, nh, imageops::FilterType::Triangle))
+}
+
+/// Tamanho final usado por `prepare_rgb`/`prepare_alpha`.
+fn scaled_size(w: u32, h: u32, max_side: u32) -> (u32, u32) {
+    let scale = (max_side as f32 / w.max(h) as f32).min(MAX_UPSCALE);
+    if (scale - 1.0).abs() <= 0.01 {
+        return (w, h);
+    }
+    (((w as f32 * scale).round() as u32).max(1), ((h as f32 * scale).round() as u32).max(1))
 }
 
 /// Converte para tons de cinza (luminância perceptual, Rec. 601).
@@ -223,6 +245,16 @@ mod tests {
         let img = RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 0]));
         let rgb = prepare_rgb(&img, 100);
         assert!(rgb.pixels().all(|p| p.0 == [255, 255, 255]));
+    }
+
+    #[test]
+    fn alfa_acompanha_o_tamanho() {
+        let opaca = RgbaImage::from_pixel(100, 50, image::Rgba([10, 20, 30, 255]));
+        assert!(prepare_alpha(&opaca, 50).is_none());
+        let mut img = opaca.clone();
+        img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        let a = prepare_alpha(&img, 50).unwrap();
+        assert_eq!(a.dimensions(), prepare_rgb(&img, 50).dimensions());
     }
 
     #[test]

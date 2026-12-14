@@ -711,9 +711,11 @@ dependencies = [
 name = "criador_modelos"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "earcut",
  "eframe",
  "egui-pop-phosphor",
+ "flate2",
  "image",
  "resvg",
  "rfd",
